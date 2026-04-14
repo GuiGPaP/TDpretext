@@ -1,0 +1,12 @@
+# TouchDesigner backups and caches
+Backup/
+TDImportCache/
+*.toeBackup
+TDpretext.[0-9]*.toe
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

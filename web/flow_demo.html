@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0b0b0f; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module">
+import {
+  prepareWithSegments,
+  layoutNextLine
+} from 'https://esm.sh/@chenglou/pretext@0.0.5';
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// --- Configurable state ---
+let CFG = {
+  fontFamily: 'Segoe UI',
+  fontSize: 34,
+  fontWeight: '600',
+  lineHeight: 50,
+  textColor: 'rgba(245,247,248,0.94)',
+  bgColor: 'rgba(11,11,15,1)',
+  padding: 40,
+  pointerRadius: 120,
+  minSegWidth: 100,
+  numObstacles: 2,
+  obstacleRadius: 80,
+  shadowBlur: 16,
+  orbOpacity: 0.35,
+  bitmapObstacle: false,
+  bitmapMargin: 12,
+  ghostOpacity: 0.5,
+};
+
+// Orb color palette
+const ORB_COLORS = [
+  [130, 100, 255],
+  [80, 200, 255],
+  [255, 120, 180],
+  [120, 255, 160],
+  [255, 200, 80],
+  [200, 100, 255],
+];
+
+let text = "The future of layout is not CSS. It is not the DOM. It is not even the browser. The future of layout is math, pure, beautiful, dependency-free math that runs anywhere a canvas context exists. Pretext proves this by measuring and laying out multilingual text in under 0.1ms, using nothing but measureText and arithmetic. No reflow. No style recalc. No layout thrashing. Just prepare once, layout per frame, render with fillText. This is what 500x faster looks like. And it works with every language, every emoji, every bidirectional script on earth.";
+
+let pointerX = -999, pointerY = -999;
+let pointerVisualX = -999, pointerVisualY = -999;
+let time = 0;
+
+// Mouse events (native fallback + TD injection)
+document.addEventListener('mousemove', e => {
+  pointerX = e.clientX;
+  pointerY = e.clientY;
+});
+window.setPointer = function(x, y) {
+  pointerX = x;
+  pointerY = y;
+};
+
+// --- Row-span obstacle support (multi-span per row for concave shapes) ---
+// Format: array of rows, each row is null or array of [startNorm, endNorm] pairs
+let obstacleSpans = null;
+
+window.updateObstacleSpans = function(spans) {
+  obstacleSpans = spans;
+};
+window.updateObstacleImage = function() {};
+
+// Collect all blocked spans across a vertical margin band, then merge overlaps
+function getBlockedSpans(row, numRows, canvasW, margin) {
+  const rowMargin = Math.ceil(margin * numRows / canvasW);
+  const raw = [];
+  for (let dy = -rowMargin; dy <= rowMargin; dy++) {
+    const r = row + dy;
+    if (r < 0 || r >= numRows || !obstacleSpans[r]) continue;
+    for (const span of obstacleSpans[r]) {
+      raw.push([span[0] * canvasW - margin, span[1] * canvasW + margin]);
+    }
+  }
+  if (raw.length === 0) return [];
+  // Sort and merge overlapping spans
+  raw.sort((a, b) => a[0] - b[0]);
+  const merged = [raw[0]];
+  for (let i = 1; i < raw.length; i++) {
+    const last = merged[merged.length - 1];
+    if (raw[i][0] <= last[1]) {
+      last[1] = Math.max(last[1], raw[i][1]);
+    } else {
+      merged.push(raw[i]);
+    }
+  }
+  return merged;
+}
+
+function buildSegmentsBitmap(x, width, baselineY, canvasW, canvasH) {
+  if (!obstacleSpans || obstacleSpans.length === 0) return [{ x, width }];
+  const numRows = obstacleSpans.length;
+  const row = Math.round((baselineY / canvasH) * numRows);
+  if (row < 0 || row >= numRows) return [{ x, width }];
+
+  const blocked = getBlockedSpans(row, numRows, canvasW, CFG.bitmapMargin);
+  if (blocked.length === 0) return [{ x, width }];
+
+  // Subtract blocked spans from the available line [x, x+width]
+  const end = x + width;
+  let segs = [{ x, width }];
+  for (const blk of blocked) {
+    segs = segs.flatMap(s => {
+      const sEnd = s.x + s.width;
+      if (blk[1] <= s.x || blk[0] >= sEnd) return [s];
+      const result = [];
+      if (blk[0] > s.x) result.push({ x: s.x, width: blk[0] - s.x });
+      if (sEnd > blk[1]) result.push({ x: blk[1], width: sEnd - blk[1] });
+      return result;
+    });
+  }
+  segs = segs.filter(s => s.width >= CFG.minSegWidth);
+  return segs.length > 0 ? segs : [{ x, width }];
+}
+
+// Pretext cache
+const cache = new Map();
+function getPrepared(t, font) {
+  const key = font + '::' + t;
+  if (cache.has(key)) return cache.get(key);
+  const p = prepareWithSegments(t, font);
+  cache.set(key, p);
+  return p;
+}
+
+function getFont() {
+  return CFG.fontWeight + ' ' + CFG.fontSize + 'px "' + CFG.fontFamily + '", sans-serif';
+}
+
+// Circle-based segment builder
+function buildSegments(x, width, baselineY, obstacles) {
+  let segs = [{ x, width }];
+  for (const obs of obstacles) {
+    const dy = Math.abs(baselineY - obs.y);
+    if (dy >= obs.radius) continue;
+    const dx = Math.sqrt(obs.radius * obs.radius - dy * dy);
+    const left = obs.x - dx;
+    const right = obs.x + dx;
+    segs = segs.flatMap(s => {
+      const end = s.x + s.width;
+      if (right <= s.x || left >= end) return [s];
+      const result = [];
+      if (left - s.x > 0) result.push({ x: s.x, width: left - s.x });
+      if (end - right > 0) result.push({ x: right, width: end - right });
+      return result;
+    });
+  }
+  return segs.filter(s => s.width >= CFG.minSegWidth).sort((a, b) => a.x - b.x);
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function drawOrb(cx, cy, radius, rgb, opacity) {
+  const inner = 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + opacity + ')';
+  const outer = 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',0)';
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+  grad.addColorStop(0, inner);
+  grad.addColorStop(1, outer);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// Floating obstacle motion seeds
+const SEEDS = [
+  { fx: 0.25, fy: 0.45, ax: 1.1, ay: 0.7, dx: 40, dy: 30 },
+  { fx: 0.70, fy: 0.60, ax: 0.85, ay: 0.95, dx: 35, dy: 25 },
+  { fx: 0.50, fy: 0.30, ax: 0.65, ay: 1.2, dx: 50, dy: 35 },
+  { fx: 0.15, fy: 0.70, ax: 1.3, ay: 0.55, dx: 30, dy: 40 },
+  { fx: 0.80, fy: 0.35, ax: 0.9, ay: 0.75, dx: 45, dy: 20 },
+  { fx: 0.40, fy: 0.80, ax: 1.05, ay: 0.6, dx: 25, dy: 45 },
+];
+
+function render() {
+  time += 0.016;
+  const W = canvas.width;
+  const H = canvas.height;
+
+  pointerVisualX = lerp(pointerVisualX, pointerX, 0.5);
+  pointerVisualY = lerp(pointerVisualY, pointerY, 0.5);
+
+  // Background
+  ctx.fillStyle = CFG.bgColor;
+  ctx.fillRect(0, 0, W, H);
+
+  // Draw ghost silhouette (bitmap mode)
+  if (CFG.bitmapObstacle && obstacleSpans && CFG.ghostOpacity > 0) {
+    ctx.globalAlpha = CFG.ghostOpacity;
+    ctx.fillStyle = 'rgba(200,200,220,0.3)';
+    const numRows = obstacleSpans.length;
+    const rowH = H / numRows;
+    for (let r = 0; r < numRows; r++) {
+      if (!obstacleSpans[r]) continue;
+      for (const span of obstacleSpans[r]) {
+        const lx = span[0] * W;
+        const rx = span[1] * W;
+        ctx.fillRect(lx, r * rowH, rx - lx, rowH);
+      }
+    }
+    ctx.globalAlpha = 1.0;
+  }
+
+  // Build obstacles (circle mode)
+  const obstacles = [];
+  if (!CFG.bitmapObstacle) {
+    if (CFG.pointerRadius > 0) {
+      obstacles.push({ x: pointerVisualX, y: pointerVisualY, radius: CFG.pointerRadius });
+    }
+    const n = Math.min(CFG.numObstacles, SEEDS.length);
+    for (let i = 0; i < n; i++) {
+      const s = SEEDS[i];
+      obstacles.push({
+        x: W * s.fx + Math.sin(time * s.ax) * s.dx,
+        y: H * s.fy + Math.cos(time * s.ay) * s.dy,
+        radius: CFG.obstacleRadius * (0.7 + 0.3 * Math.sin(time * 0.5 + i))
+      });
+    }
+    if (CFG.pointerRadius > 0) {
+      drawOrb(pointerVisualX, pointerVisualY, CFG.pointerRadius, ORB_COLORS[0], CFG.orbOpacity);
+    }
+    for (let i = 0; i < n; i++) {
+      const o = obstacles[i + (CFG.pointerRadius > 0 ? 1 : 0)];
+      if (!o) continue;
+      const rgb = ORB_COLORS[(i + 1) % ORB_COLORS.length];
+      drawOrb(o.x, o.y, o.radius, rgb, CFG.orbOpacity * 0.7);
+    }
+  }
+
+  // Layout text
+  const font = getFont();
+  const prepared = getPrepared(text, font);
+  let cursor = { segmentIndex: 0, graphemeIndex: 0 };
+  let exhausted = false;
+
+  ctx.font = font;
+  ctx.fillStyle = CFG.textColor;
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(22,12,42,0.3)';
+  ctx.shadowBlur = CFG.shadowBlur;
+
+  const startY = CFG.padding + CFG.lineHeight / 2;
+  for (let y = startY; y < H - CFG.padding && !exhausted; y += CFG.lineHeight) {
+    const segs = CFG.bitmapObstacle
+      ? buildSegmentsBitmap(CFG.padding, W - CFG.padding * 2, y, W, H)
+      : buildSegments(CFG.padding, W - CFG.padding * 2, y, obstacles);
+
+    for (const seg of segs) {
+      const line = layoutNextLine(prepared, cursor, seg.width);
+      if (!line) { exhausted = true; break; }
+      ctx.fillText(line.text, seg.x, y);
+      cursor = line.end;
+    }
+  }
+
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  requestAnimationFrame(render);
+}
+
+// --- TD API ---
+window.pretextReady = false;
+
+window.updateText = function(newText) {
+  text = newText;
+  cache.clear();
+};
+
+window.updateConfig = function(cfg) {
+  const fontChanged = (
+    cfg.fontFamily !== CFG.fontFamily ||
+    cfg.fontSize !== CFG.fontSize ||
+    cfg.fontWeight !== CFG.fontWeight
+  );
+  Object.assign(CFG, cfg);
+  if (fontChanged) cache.clear();
+};
+
+document.fonts.ready.then(() => {
+  window.pretextReady = true;
+  requestAnimationFrame(render);
+});
+</script>
+</body>
+</html>
