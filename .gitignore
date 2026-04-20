@@ -3,6 +3,8 @@ Backup/
 TDImportCache/
 *.toeBackup
 TDpretext.[0-9]*.toe
+TDpretext.spotify.toe
+TDpretext.spotify.11.toe
 
 # OS / editor
 .DS_Store
